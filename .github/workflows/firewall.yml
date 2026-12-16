@@ -97,7 +97,115 @@ jobs:
           echo "=============================================="
 
       # ============================================================
-      # 4. Upload SSD findings
+      # 4. Send OpsMx SSD Simulated Event
+      #
+      # This reports GitHub Actions build/repository/application
+      # metadata to SSD. It is separate from the SSD scanner CLI.
+      # The integration token is pre-generated outside this workflow
+      # and stored in the OPSMX_TOKEN repository secret.
+      # ============================================================
+      - name: Trigger SSD Simulated Event
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        env:
+          OPSMX_BASE_URL: ${{ secrets.OPSMX_BASE_URL }}
+          OPSMX_TOKEN: ${{ secrets.OPSMX_TOKEN }}
+
+          # Configure these as GitHub repository variables.
+          SSD_ACCOUNT: ${{ vars.SSD_ACCOUNT }}
+          SSD_APPLICATION_NAME: ${{ vars.SSD_APPLICATION_NAME }}
+          SSD_NAMESPACE: ${{ vars.SSD_NAMESPACE }}
+
+          # Optional: set both variables when this workflow has a
+          # container image to report. This source-code-only workflow
+          # does not currently build an image, so these may be empty.
+          IMAGENAME: ${{ vars.IMAGENAME }}
+          SERVICE_NAME: ${{ vars.SERVICE_NAME }}
+          # Optional JSON array for multiple images, for example:
+          # [{"image":"registry/org/frontend:v1","service":"frontend"},
+          #  {"image":"registry/org/backend:v1","service":"backend"}]
+          SSD_ARTIFACTS_JSON: ${{ vars.SSD_ARTIFACTS_JSON }}
+        run: |
+          set -euo pipefail
+
+          : "${OPSMX_BASE_URL:?Missing repository secret OPSMX_BASE_URL}"
+          : "${OPSMX_TOKEN:?Missing repository secret OPSMX_TOKEN}"
+          : "${SSD_ACCOUNT:?Missing repository variable SSD_ACCOUNT}"
+          : "${SSD_APPLICATION_NAME:?Missing repository variable SSD_APPLICATION_NAME}"
+          : "${SSD_NAMESPACE:?Missing repository variable SSD_NAMESPACE}"
+
+          # Avoid exposing the token in workflow logs.
+          echo "::add-mask::${OPSMX_TOKEN}"
+
+          command -v jq >/dev/null 2>&1 || {
+            echo "jq is required but was not found on the runner."
+            exit 1
+          }
+
+          # Build the artifacts array. The JSON variable supports multiple
+          # images; IMAGENAME/SERVICE_NAME is a convenient single-image path.
+          if [[ -n "${SSD_ARTIFACTS_JSON}" ]]; then
+            printf '%s' "${SSD_ARTIFACTS_JSON}" | jq -e '
+              type == "array" and
+              all(.[]; (.image | type == "string" and length > 0) and
+                      (.service | type == "string" and length > 0))
+            ' >/dev/null || {
+              echo "SSD_ARTIFACTS_JSON must be a JSON array of image/service objects."
+              exit 1
+            }
+            ARTIFACTS_JSON="$(printf '%s' "${SSD_ARTIFACTS_JSON}" | jq -c '.')"
+          elif [[ -n "${IMAGENAME}" || -n "${SERVICE_NAME}" ]]; then
+            if [[ -z "${IMAGENAME}" || -z "${SERVICE_NAME}" ]]; then
+              echo "IMAGENAME and SERVICE_NAME must both be set for a single artifact."
+              exit 1
+            fi
+            ARTIFACTS_JSON="$(jq -cn --arg image "${IMAGENAME}" --arg service "${SERVICE_NAME}" '[{image: $image, service: $service}]')"
+          else
+            ARTIFACTS_JSON='[]'
+          fi
+
+          OPSMX_BASE_URL="${OPSMX_BASE_URL%/}"
+          GIT_BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+
+          echo "Preparing SSD simulated event payload..."
+
+          jq -n \
+            --arg jobname "${GITHUB_WORKFLOW}" \
+            --arg buildnumber "${GITHUB_RUN_NUMBER}" \
+            --arg joburl "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --arg builduser "${GITHUB_ACTOR}" \
+            --arg giturl "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
+            --arg gitbranch "${GIT_BRANCH}" \
+            --arg account "${SSD_ACCOUNT}" \
+            --arg appname "${SSD_APPLICATION_NAME}" \
+            --arg namespace "${SSD_NAMESPACE}" \
+            --argjson artifacts "${ARTIFACTS_JSON}" \
+            '{
+              jobname: $jobname,
+              buildnumber: $buildnumber,
+              joburl: $joburl,
+              builduser: $builduser,
+              giturl: $giturl,
+              gitbranch: $gitbranch,
+              account: $account,
+              applicationname: $appname,
+              namespace: $namespace,
+              artifacts: $artifacts
+            }' > payload.json
+
+          echo "Sending simulated event to OpsMx SSD..."
+
+          curl --silent --show-error --fail --location \
+            "${OPSMX_BASE_URL}/webhook/v1/ssd" \
+            --header "X-OpsMx-Auth: ${OPSMX_TOKEN}" \
+            --header "Content-Type: application/json" \
+            --data-binary @payload.json \
+            --output /dev/null
+
+          echo "SSD simulated event sent successfully."
+
+      # ============================================================
+      # 5. Upload SSD findings
       #
       # This MUST run even if the SSD scan fails so that the
       # developer can inspect the results.
@@ -116,7 +224,7 @@ jobs:
           if-no-files-found: warn
 
       # ============================================================
-      # 5. Comment on the PR with scan results
+      # 6. Comment on the PR with scan results
       #
       # github-script uses the automatically generated GITHUB_TOKEN.
       #
@@ -152,7 +260,7 @@ jobs:
             await createPRComment(github, context, secrets);
 
       # ============================================================
-      # 6. Show artifact information in workflow logs
+      # 7. Show artifact information in workflow logs
       #
       # Informational only. It must never affect the SSD security
       # decision.
